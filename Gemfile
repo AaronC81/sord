@@ -7,5 +7,5 @@ gemspec
 # Used by resolver tests, to ensure Sord can import bundled RBIs from gems.
 gem 'resolver-test', path: 'spec/resolver-test-gem'
 
-# Needed until AaronC81/parlour#156 is released.
+# https://github.com/AaronC81/parlour/pull/156
 gem 'parlour', github: 'apiology/parlour', branch: 'parse-stacked-overload-sigs-upstream'
