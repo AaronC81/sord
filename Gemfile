@@ -9,3 +9,6 @@ gem 'resolver-test', path: 'spec/resolver-test-gem'
 
 # https://github.com/AaronC81/parlour/pull/156
 gem 'parlour', github: 'apiology/parlour', branch: 'parse-stacked-overload-sigs-upstream'
+
+# https://github.com/lsegal/yard/pull/1749
+gem 'yard', github: 'apiology/yard', branch: 'read-inline-rbs-comments'

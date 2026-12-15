@@ -12,7 +12,8 @@ module Sord
   class Generator
     VALID_MODES = [:rbi, :rbs]
 
-    # An RBS method type written out as given in an inline RBS comment.
+    # An RBS method type written out as YARD read it from an RBS comment or
+    # file, such as `(Integer) -> Integer`.
     class RawMethodSignature < Parlour::RbsGenerator::MethodSignature
       # @return [String]
       attr_reader :rbs
@@ -33,33 +34,6 @@ module Sord
       # @return [Array<String>]
       def generate_rbs(_options)
         [rbs]
-      end
-    end
-
-    # An RBS block type written out as given in an inline RBS comment.
-    class RawBlock < Parlour::RbsGenerator::Block
-      # @return [String]
-      attr_reader :rbs
-
-      # @param rbs [String]
-      # @param required [Boolean]
-      def initialize(rbs, required)
-        # Parlour::RbsGenerator::Block#initialize only accepts a
-        # Parlour::Types::Proc
-        @rbs = rbs
-        @required = required
-      end
-
-      # @param other [Object]
-      # @return [Boolean]
-      def ==(other)
-        RawBlock === other && rbs == other.rbs && required == other.required
-      end
-
-      # @param _options [Parlour::Options]
-      # @return [Array<String>]
-      def generate_rbs(_options)
-        ["#{required ? '' : '?'}{ #{rbs} }"]
       end
     end
 
@@ -222,9 +196,9 @@ module Sord
           end
         when :rbs
           return_tags = constant.tags('return')
-          rbs_type = trailing_rbs_type_in_file(constant, constant.source.lines.length)
-          returns = if rbs_type
-            Parlour::Types::Raw.new(rbs_type)
+          rbs = return_tags.length == 1 && rbs_of(return_tags.first)
+          returns = if rbs
+            Parlour::Types::Raw.new(rbs)
           elsif return_tags.empty?
             Logging.omit("no YARD return type given, using untyped", constant)
             Parlour::Types::Untyped.new
@@ -253,8 +227,7 @@ module Sord
         parser = YARD::Docstring.parser
         parser.parse(item.docstring.all)
 
-        # Leave out `#: Type` inline RBS comments
-        docs_array = parser.text.split("\n").grep_v(/^:\s/)
+        docs_array = parser.text.split("\n")
 
         # Add @param tags if there are any with names and descriptions.
         params = parser.tags.select { |tag| tag.tag_name == 'param' && tag.is_a?(YARD::Tags::Tag) && !tag.name.nil? }
@@ -354,86 +327,24 @@ module Sord
       method.overridden_method.tag(tag_name)
     end
 
-    # RBS method types from `#: Type` and `# @rbs Type` comment lines, one per
-    # overload, used verbatim in RBS output.
-    # @param method [YARD::CodeObjects::MethodObject]
-    # @return [Array<String>]
-    def rbs_method_types(method)
-      # A trailing comment on the `def` line is the return type
-      return [] unless @mode == :rbs && method.docstring.line != method.line
-
-      method.docstring.all.lines.each_with_object([]) do |line, types|
-        if line =~ /^:\s+(.+)$/ || line =~ /^@rbs\s+([(\[?{.-].*)$/
-          types << $1.strip
-        elsif line =~ /^\s+(\|.*)$/ && types.any?
-          types[-1] = "#{types[-1]} #{$1.strip}"
-        end
-      end
-    end
-
-    # Types from `# @rbs name: Type` and `# @rbs return: Type` comment lines,
-    # used verbatim in RBS output. Splat, double-splat and block parameters
-    # keep their `*`, `**` or `&` in the key, with or without a name.
-    # @param method [YARD::CodeObjects::MethodObject]
-    # @return [Hash{String => String}]
-    def rbs_annotation_types(method)
-      return {} unless @mode == :rbs
-
-      method.docstring.all.scan(/^@rbs\s+(\*\*|\*|&)?(\w*)\s*:\s*(.+)$/)
-        .to_h { |prefix, name, type| ["#{prefix}#{name}", type.sub(/\s--(\s.*)?$/, '').strip] }
-    end
-
-    # Parses Ruby code without printing syntax errors.
-    # @param code [String]
-    # @return [Array(Parser::AST::Node, Array<Parser::Source::Comment>)]
-    # @raise [Parser::SyntaxError]
-    def parse_ruby_with_comments(code)
-      parser = Parser::CurrentRuby.new
-      parser.diagnostics.all_errors_are_fatal = true
-      parser.diagnostics.ignore_warnings = true
-      parser.parse_with_comments(Parser::Source::Buffer.new('(sord)', source: code))
-    end
-
-    # The type in a trailing `#: Type` comment on a line of Ruby code.
-    # @param code [String]
-    # @param line [Integer] The line of `code`, starting at 1, to look on.
+    # The RBS a tag was built from, for RBS output. YARD keeps it when its
+    # own types read differently, as for a record (`{ a: Integer }`).
+    # @param tag [YARD::Tags::Tag, nil]
     # @return [String, nil]
-    def trailing_rbs_type(code, line)
-      _, comments = parse_ruby_with_comments(code)
-      comment = comments.find { |c| c.loc.line == line && c.text =~ /\A#:\s/ }
-      comment&.text&.delete_prefix('#:')&.strip
-    rescue Parser::SyntaxError
-      nil
+    def rbs_of(tag)
+      tag.rbs if @mode == :rbs && tag.respond_to?(:rbs)
     end
 
-    # The type in a trailing `#: Type` comment on the line where a YARD
-    # object's source code ends, such as an attribute or constant.
-    # @param object [YARD::CodeObjects::Base]
-    # @param source_lines [Integer] How many lines the object's source spans.
-    # @return [String, nil]
-    def trailing_rbs_type_in_file(object, source_lines = 1)
-      return nil unless @mode == :rbs && object.file && object.line && File.file?(object.file)
+    # The element type of a splat parameter's RBS, which YARD keeps as the
+    # whole collection: `*a: String` is kept as `Array[String]`.
+    # @param rbs [String]
+    # @param name [String]
+    # @return [String]
+    def splat_element_rbs(rbs, name)
+      return rbs[/\AHash\[Symbol, (.*)\]\z/m, 1] || rbs if name.start_with?('**')
+      return rbs[/\AArray\[(.*)\]\z/m, 1] || rbs if name.start_with?('*')
 
-      @file_lines ||= {}
-      @file_lines[object.file] ||= File.readlines(object.file)
-      code = @file_lines[object.file][(object.line - 1), source_lines]&.join
-      code && trailing_rbs_type(code, source_lines)
-    end
-
-    # The return type in a trailing `#: Type` comment after a method's
-    # parameters.
-    # @param method [YARD::CodeObjects::MethodObject]
-    # @return [String, nil]
-    def trailing_rbs_return_type(method)
-      return nil unless @mode == :rbs && method.source
-
-      node, = parse_ruby_with_comments(method.source)
-      return nil unless node && %i[def defs].include?(node.type)
-
-      args = node.type == :def ? node.children[1] : node.children[2]
-      trailing_rbs_type(method.source, args.loc.expression&.last_line || node.loc.name.line)
-    rescue Parser::SyntaxError
-      nil
+      rbs
     end
 
     # Given a YARD NamespaceObject, add lines defining its methods and their
@@ -456,11 +367,12 @@ module Sord
           next
         end
 
-        method_types = rbs_method_types(meth)
-        if method_types.any?
+        # Overloads YARD built from RBS keep their whole method types
+        overloads = meth.tags("overload")
+        if overloads.any? && overloads.all? { |overload| rbs_of(overload) }
           @current_object.create_method(
             meth.name.to_s,
-            method_types.map { |type| RawMethodSignature.new(type) },
+            overloads.map { |overload| RawMethodSignature.new(rbs_of(overload)) },
             class_method: meth.scope == :class
           ) do |m|
             add_comments(meth, m)
@@ -494,16 +406,11 @@ module Sord
           parameter_names_and_defaults_to_tags[['&blk']] = nil
         end
 
-        rbs_types = rbs_annotation_types(meth)
-        rbs_block_type = rbs_types.find { |key, _| key.start_with?('&') }&.last
-
         parameter_types = parameter_names_and_defaults_to_tags.map do |name_and_default, tag|
           name = name_and_default.first
-          splat = name[/\A\*\*?/]
-          rbs_type = rbs_types[name.delete_suffix(':')] || (splat && rbs_types[splat])
 
-          if rbs_type && !name.start_with?('&')
-            Parlour::Types::Raw.new(rbs_type)
+          if (rbs = rbs_of(tag))
+            Parlour::Types::Raw.new(splat_element_rbs(rbs, name))
           elsif tag
             TypeConverter.yard_to_parlour(tag.types, meth, @type_converter_config)
           elsif name.start_with? '&'
@@ -517,10 +424,13 @@ module Sord
             params = yieldparams.map.with_index do |param, i|
               Parlour::Types::Proc::Parameter.new(
                 param.name&.gsub('*', '') || "arg#{i}",
-                TypeConverter.yard_to_parlour(param.types, meth, @type_converter_config)
+                rbs_of(param) ? Parlour::Types::Raw.new(rbs_of(param)) :
+                  TypeConverter.yard_to_parlour(param.types, meth, @type_converter_config)
               )
             end
-            returns = TypeConverter.yard_to_parlour(yieldreturn, meth, @type_converter_config)
+            yieldreturn_rbs = rbs_of(method_tag(meth, 'yieldreturn'))
+            returns = yieldreturn_rbs ? Parlour::Types::Raw.new(yieldreturn_rbs) :
+              TypeConverter.yard_to_parlour(yieldreturn, meth, @type_converter_config)
 
             # Create proc types, if possible
             if yieldparams.empty? && yieldreturn.nil?
@@ -575,8 +485,8 @@ module Sord
         return_tags = method_tags(meth, 'return')
         returns = if meth.name == :initialize && !@use_original_initialize_return
           nil
-        elsif (rbs_return_type = rbs_types['return'] || trailing_rbs_return_type(meth))
-          Parlour::Types::Raw.new(rbs_return_type)
+        elsif (rbs = rbs_of(method_tag(meth, 'return')))
+          Parlour::Types::Raw.new(rbs)
         elsif return_tags.length == 0
           Logging.omit("no YARD return type given, using untyped", meth)
           Parlour::Types::Untyped.new
@@ -634,14 +544,13 @@ module Sord
             add_comments(meth, m)
           end
         when :rbs
-          block = if rbs_block_type
-            RawBlock.new(rbs_block_type.delete_prefix('?').strip, !rbs_block_type.start_with?('?'))
-          elsif rbs_block && !rbs_block.is_a?(Parlour::Types::Untyped)
-            Parlour::RbsGenerator::Block.new(rbs_block, false)
-          end
           @current_object.create_method(
             meth.name.to_s,
-            [Parlour::RbsGenerator::MethodSignature.new(parlour_params, returns, block: block)],
+            [Parlour::RbsGenerator::MethodSignature.new(
+              parlour_params, returns, block: rbs_block && !rbs_block.is_a?(Parlour::Types::Untyped) \
+                ? Parlour::RbsGenerator::Block.new(rbs_block, false)
+                : nil
+            )],
             class_method: meth.scope == :class
           ) do |m|
             add_comments(meth, m)
@@ -682,9 +591,9 @@ module Sord
 
           # Use untyped if not types specified anywhere, otherwise try to
           # compute Parlour type given all these types
-          rbs_type = trailing_rbs_type_in_file(reader || writer)
-          if rbs_type
-            parlour_type = Parlour::Types::Raw.new(rbs_type)
+          rbs = rbs_of(reader&.tag(:return)) || rbs_of(writer&.tag(:param))
+          if rbs
+            parlour_type = Parlour::Types::Raw.new(rbs)
           elsif yard_types.empty?
             Logging.omit("no YARD type given for #{name.inspect}, using untyped", reader || writer)
             parlour_type = Parlour::Types::Untyped.new

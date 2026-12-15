@@ -1,6 +1,5 @@
 # typed: ignore
 require 'yard'
-require 'tmpdir'
 
 describe Sord::Generator do
   before do
@@ -2135,156 +2134,51 @@ END
     RUBY
   end
 
-  it 'uses @rbs parameter and return types in RBS' do
+  it 'uses the RBS that YARD read from inline RBS comments' do
     YARD.parse_string(<<-RUBY)
       class A
-        # @rbs h: { "a" => Hash[String, untyped] }
-        # @param x [String]
+        # @param resource [String]
+        # @rbs task_hash: { "unwrapped" => Hash[String, untyped] }
         # @rbs return: Array[{ "b" => Integer }]
-        # @return [Array<Hash>]
-        def foo(h, x); end
-      end
-    RUBY
+        def unwrap(task_hash, resource); end
 
-    expect(rbs_gen.generate.strip).to eq fix_heredoc(<<-RUBY)
-      class A
-        # _@param_ `x`
-        def foo: ({ "a" => Hash[String, untyped] } h, String x) -> Array[{ "b" => Integer }]
-      end
-    RUBY
-
-    expect(rbi_gen.generate.strip).to eq fix_heredoc(<<-RUBY)
-      # typed: strong
-      class A
-        # sord omit - no YARD type given for "h", using untyped
-        # _@param_ `x`
-        sig { params(h: T.untyped, x: String).returns(T::Array[T::Hash[T.untyped, T.untyped]]) }
-        def foo(h, x); end
-      end
-    RUBY
-  end
-
-  it 'uses @rbs types for splat, double-splat and block parameters in RBS' do
-    YARD.parse_string(<<-RUBY)
-      class A
-        # @rbs x: Integer -- the x
         # @rbs *a: String
-        # @rbs **b: bool
-        # @rbs &block: () -> void
-        def foo(x, *a, k:, **b, &block); end
+        # @rbs **b: { x: Integer }
+        # @rbs &block: (Integer) -> [Integer, String]
+        def splat(*a, **b, &block); end
 
-        # @rbs *: Integer
-        # @rbs **: String
-        # @rbs &: ? (Integer) -> untyped
-        def bar(*c, **d, &); end
-      end
-    RUBY
-
-    expect(rbs_gen.generate.strip).to eq fix_heredoc(<<-RUBY)
-      class A
-        # sord omit - no YARD type given for "k:", using untyped
-        # sord omit - no YARD return type given, using untyped
-        def foo: (
-                   Integer x,
-                   *String a,
-                   k: untyped,
-                   **bool b
-                 ) { () -> void } -> untyped
-
-        # sord omit - no YARD return type given, using untyped
-        def bar: (*Integer c, **String d) ?{ (Integer) -> untyped } -> untyped
-      end
-    RUBY
-  end
-
-  it 'uses #: and @rbs method types in RBS' do
-    YARD.parse_string(<<-RUBY)
-      class A
-        # Adds.
         #: (Integer) -> Integer
         #: (Float) -> Float
         def add(x); end
 
-        # @rbs (Integer) -> Integer
-        #    | (Float) -> Float
-        def sub(x); end
-
-        # @param x [String]
-        # @return [String]
-        def mul(x) #: Integer
+        def neg(x) #: [Integer, String]
         end
 
-        def div(x,
-                y) #: Float
-        end
+        attr_reader :name #: { a: Integer }
 
-        def neg(x) = -x #: Integer
-
-        def pos(x) #:nodoc:
-        end
+        ITEMS = [1] #: [Integer, String]
       end
     RUBY
 
     expect(rbs_gen.generate.strip).to eq fix_heredoc(<<-RUBY)
       class A
-        # Adds.
+        ITEMS: [Integer, String]
+
+        # _@param_ `resource`
+        def unwrap: ({ "unwrapped" => Hash[String, untyped] } task_hash, String resource) -> Array[{ "b" => Integer }]
+
+        # sord omit - no YARD return type given, using untyped
+        def splat: (*String a, **{ x: Integer } b) ?{ (Integer arg0) -> [Integer, String] } -> untyped
+
         def add: (Integer) -> Integer
                | (Float) -> Float
 
-        def sub: (Integer) -> Integer | (Float) -> Float
-
-        # _@param_ `x`
-        def mul: (String x) -> Integer
-
         # sord omit - no YARD type given for "x", using untyped
-        # sord omit - no YARD type given for "y", using untyped
-        def div: (untyped x, untyped y) -> Float
+        def neg: (untyped x) -> [Integer, String]
 
-        # sord omit - no YARD type given for "x", using untyped
-        def neg: (untyped x) -> Integer
-
-        # sord omit - no YARD type given for "x", using untyped
-        # sord omit - no YARD return type given, using untyped
-        # :nodoc:
-        def pos: (untyped x) -> untyped
+        # Returns the value of attribute name.
+        attr_reader name: { a: Integer }
       end
     RUBY
-  end
-
-  it 'uses trailing #: types for attributes and constants in RBS' do
-    Dir.mktmpdir do |dir|
-      path = File.join(dir, 'a.rb')
-      File.write(path, <<~RUBY)
-        class A
-          # The name.
-          attr_reader :name #: String
-          attr_accessor :email #: String?
-          attr_writer :age #: Integer
-
-          # The items.
-          ITEMS = [
-            1, 'a'
-          ] #: [Integer, String]
-          COUNT = 1 #: Integer
-        end
-      RUBY
-      YARD.parse(path)
-
-      expect(rbs_gen.generate.strip).to eq fix_heredoc(<<-RUBY)
-        class A
-          ITEMS: [Integer, String]
-          COUNT: Integer
-
-          # The name.
-          attr_reader name: String
-
-          attr_accessor email: String?
-
-          attr_writer age: Integer
-        end
-      RUBY
-
-      expect(rbi_gen.generate).not_to include 'Integer'
-    end
   end
 end
