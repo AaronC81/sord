@@ -12,6 +12,31 @@ module Sord
   class Generator
     VALID_MODES = [:rbi, :rbs]
 
+    # An RBS method type written out as YARD read it from an RBS comment or
+    # file, such as `(Integer) -> Integer`.
+    class RawMethodSignature < Parlour::RbsGenerator::MethodSignature
+      # @return [String]
+      attr_reader :rbs
+
+      # @param rbs [String]
+      def initialize(rbs)
+        super([], nil)
+        @rbs = rbs
+      end
+
+      # @param other [Object]
+      # @return [Boolean]
+      def ==(other)
+        RawMethodSignature === other && rbs == other.rbs
+      end
+
+      # @param _options [Parlour::Options]
+      # @return [Array<String>]
+      def generate_rbs(_options)
+        [rbs]
+      end
+    end
+
     # @return [Integer] The number of objects this generator has processed so
     #   far.
     def object_count
@@ -171,7 +196,10 @@ module Sord
           end
         when :rbs
           return_tags = constant.tags('return')
-          returns = if return_tags.empty?
+          rbs = return_tags.length == 1 && rbs_of(return_tags.first)
+          returns = if rbs
+            Parlour::Types::Raw.new(rbs)
+          elsif return_tags.empty?
             Logging.omit("no YARD return type given, using untyped", constant)
             Parlour::Types::Untyped.new
           else
@@ -299,6 +327,26 @@ module Sord
       method.overridden_method.tag(tag_name)
     end
 
+    # The RBS a tag was built from, for RBS output. YARD keeps it when its
+    # own types read differently, as for a record (`{ a: Integer }`).
+    # @param tag [YARD::Tags::Tag, nil]
+    # @return [String, nil]
+    def rbs_of(tag)
+      tag.rbs if @mode == :rbs && tag.respond_to?(:rbs)
+    end
+
+    # The element type of a splat parameter's RBS, which YARD keeps as the
+    # whole collection: `*a: String` is kept as `Array[String]`.
+    # @param rbs [String]
+    # @param name [String]
+    # @return [String]
+    def splat_element_rbs(rbs, name)
+      return rbs[/\AHash\[Symbol, (.*)\]\z/m, 1] || rbs if name.start_with?('**')
+      return rbs[/\AArray\[(.*)\]\z/m, 1] || rbs if name.start_with?('*')
+
+      rbs
+    end
+
     # Given a YARD NamespaceObject, add lines defining its methods and their
     # signatures to the current file.
     # @param [YARD::CodeObjects::NamespaceObject] item
@@ -316,6 +364,19 @@ module Sord
 
         # If the method is an attribute, it'll be handled by add_attributes
         if meth.is_attribute?
+          next
+        end
+
+        # Overloads YARD built from RBS keep their whole method types
+        overloads = meth.tags("overload")
+        if overloads.any? && overloads.all? { |overload| rbs_of(overload) }
+          @current_object.create_method(
+            meth.name.to_s,
+            overloads.map { |overload| RawMethodSignature.new(rbs_of(overload)) },
+            class_method: meth.scope == :class
+          ) do |m|
+            add_comments(meth, m)
+          end
           next
         end
 
@@ -348,7 +409,9 @@ module Sord
         parameter_types = parameter_names_and_defaults_to_tags.map do |name_and_default, tag|
           name = name_and_default.first
 
-          if tag
+          if (rbs = rbs_of(tag))
+            Parlour::Types::Raw.new(splat_element_rbs(rbs, name))
+          elsif tag
             TypeConverter.yard_to_parlour(tag.types, meth, @type_converter_config)
           elsif name.start_with? '&'
             # Find yieldparams and yieldreturn
@@ -361,10 +424,13 @@ module Sord
             params = yieldparams.map.with_index do |param, i|
               Parlour::Types::Proc::Parameter.new(
                 param.name&.gsub('*', '') || "arg#{i}",
-                TypeConverter.yard_to_parlour(param.types, meth, @type_converter_config)
+                rbs_of(param) ? Parlour::Types::Raw.new(rbs_of(param)) :
+                  TypeConverter.yard_to_parlour(param.types, meth, @type_converter_config)
               )
             end
-            returns = TypeConverter.yard_to_parlour(yieldreturn, meth, @type_converter_config)
+            yieldreturn_rbs = rbs_of(method_tag(meth, 'yieldreturn'))
+            returns = yieldreturn_rbs ? Parlour::Types::Raw.new(yieldreturn_rbs) :
+              TypeConverter.yard_to_parlour(yieldreturn, meth, @type_converter_config)
 
             # Create proc types, if possible
             if yieldparams.empty? && yieldreturn.nil?
@@ -419,6 +485,8 @@ module Sord
         return_tags = method_tags(meth, 'return')
         returns = if meth.name == :initialize && !@use_original_initialize_return
           nil
+        elsif (rbs = rbs_of(method_tag(meth, 'return')))
+          Parlour::Types::Raw.new(rbs)
         elsif return_tags.length == 0
           Logging.omit("no YARD return type given, using untyped", meth)
           Parlour::Types::Untyped.new
@@ -523,7 +591,10 @@ module Sord
 
           # Use untyped if not types specified anywhere, otherwise try to
           # compute Parlour type given all these types
-          if yard_types.empty?
+          rbs = rbs_of(reader&.tag(:return)) || rbs_of(writer&.tag(:param))
+          if rbs
+            parlour_type = Parlour::Types::Raw.new(rbs)
+          elsif yard_types.empty?
             Logging.omit("no YARD type given for #{name.inspect}, using untyped", reader || writer)
             parlour_type = Parlour::Types::Untyped.new
           elsif yard_types.all? { |x| x == 'nil' }

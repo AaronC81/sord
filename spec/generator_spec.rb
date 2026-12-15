@@ -2133,4 +2133,52 @@ END
       end
     RUBY
   end
+
+  it 'uses the RBS that YARD read from inline RBS comments' do
+    YARD.parse_string(<<-RUBY)
+      class A
+        # @param resource [String]
+        # @rbs task_hash: { "unwrapped" => Hash[String, untyped] }
+        # @rbs return: Array[{ "b" => Integer }]
+        def unwrap(task_hash, resource); end
+
+        # @rbs *a: String
+        # @rbs **b: { x: Integer }
+        # @rbs &block: (Integer) -> [Integer, String]
+        def splat(*a, **b, &block); end
+
+        #: (Integer) -> Integer
+        #: (Float) -> Float
+        def add(x); end
+
+        def neg(x) #: [Integer, String]
+        end
+
+        attr_reader :name #: { a: Integer }
+
+        ITEMS = [1] #: [Integer, String]
+      end
+    RUBY
+
+    expect(rbs_gen.generate.strip).to eq fix_heredoc(<<-RUBY)
+      class A
+        ITEMS: [Integer, String]
+
+        # _@param_ `resource`
+        def unwrap: ({ "unwrapped" => Hash[String, untyped] } task_hash, String resource) -> Array[{ "b" => Integer }]
+
+        # sord omit - no YARD return type given, using untyped
+        def splat: (*String a, **{ x: Integer } b) ?{ (Integer arg0) -> [Integer, String] } -> untyped
+
+        def add: (Integer) -> Integer
+               | (Float) -> Float
+
+        # sord omit - no YARD type given for "x", using untyped
+        def neg: (untyped x) -> [Integer, String]
+
+        # Returns the value of attribute name.
+        attr_reader name: { a: Integer }
+      end
+    RUBY
+  end
 end
